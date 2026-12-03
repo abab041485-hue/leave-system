@@ -738,15 +738,28 @@
     const REALTIME_INTERVAL_MS = 15000; // sync ทุก 15 วินาที
     let realtimeTimer = null;
     let lastSyncTimestamp = null;
+    let isPushingToCloud = false;
+
+    function isValidDataset(arr) {
+      if (!Array.isArray(arr) || arr.length === 0) return false;
+      const hasEmp = arr.some(function(r) { return r && (r.record_type === 'employee' || r.record_type === 'user'); });
+      const hasHead = arr.some(function(r) { return r && r.record_type === 'head'; });
+      return hasEmp && hasHead;
+    }
 
     async function syncFromCloud() {
       const url = getCloudUrl();
-      if (!url) return false;
+      if (!url || isPushingToCloud) return false;
       try {
         const res = await fetch(url + (url.indexOf('?') === -1 ? '?action=read' : '&action=read') + '&_t=' + Date.now());
         if (!res.ok) return false;
         const json = await res.json();
         if (json && Array.isArray(json.data)) {
+          // ป้องกันการอ่านข้อมูลว่างหรือข้อมูลไม่ครบขณะกำลังเขียนลง Google Sheets
+          if (!isValidDataset(json.data)) {
+            console.warn('[Realtime] Ignored incomplete/empty cloud snapshot:', json.data.length);
+            return false;
+          }
           // Check if data has actually changed (avoid unnecessary re-renders)
           const newJson = JSON.stringify(json.data);
           const oldJson = JSON.stringify(memoryStore || []);
@@ -803,6 +816,12 @@
     async function pushToCloud(data) {
       const url = getCloudUrl();
       if (!url) return false;
+      // ล็อกความปลอดภัย: ห้ามเขียนทับ Cloud หากข้อมูลไม่ครบ (ไม่มีพนักงานหรือหัวหน้างาน)
+      if (!isValidDataset(data)) {
+        console.error('[Safety Guard] Blocked pushToCloud with incomplete dataset:', Array.isArray(data) ? data.length : 0);
+        return false;
+      }
+      isPushingToCloud = true;
       try {
         await fetch(url, {
           method: 'POST',
@@ -812,6 +831,8 @@
         return true;
       } catch (e) {
         return false;
+      } finally {
+        isPushingToCloud = false;
       }
     }
 
@@ -14140,6 +14161,7 @@
         return { isOk: true };
       },
       async create(record) {
+        await syncFromCloud();
         const data = loadStore();
         const newRec = normalizeRecord(Object.assign({}, record, {
           __backendId: record.__backendId || ('SUB_' + Date.now() + Math.random().toString(36).slice(2, 8))
@@ -14149,6 +14171,7 @@
         return { isOk: true, data: newRec };
       },
       async update(record) {
+        await syncFromCloud();
         const data = loadStore();
         const idx = data.findIndex(r => r.__backendId === record.__backendId);
         if (idx === -1) return { isOk: false, error: { message: 'ไม่พบข้อมูลที่ต้องการแก้ไข' } };
@@ -14157,6 +14180,7 @@
         return { isOk: true, data: data[idx] };
       },
       async delete(record) {
+        await syncFromCloud();
         const data = loadStore();
         const filtered = data.filter(r => r.__backendId !== record.__backendId);
         saveStore(filtered);
